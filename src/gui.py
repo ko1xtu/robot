@@ -12,14 +12,16 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from models import AudioPipeline, Detector
+from models import AudioPipeline, Detector, KevClassifier
 
 
 class Window(QMainWindow):
-    def __init__(self, detector, audio, cam_index=0):
+    def __init__(self, detector, audio, classifier, cam_index=0):
         super().__init__()
         self.detector = detector
         self.audio = audio
+        self.classifier = classifier
+        self._pending = []               # translations queued at kev, in submission order
         self.cap = cv2.VideoCapture(cam_index)
         if not self.cap.isOpened():
             raise RuntimeError(f"Could not open camera {cam_index}")
@@ -37,14 +39,38 @@ class Window(QMainWindow):
         self.statusBar().addWidget(self.status)
 
         self.audio.text_ready.connect(self.on_text)
+        self.classifier.label_ready.connect(self.on_label)
         self.audio.start()
+        self.classifier.start()
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
-        self.timer.start(30)             # ~33 fps
+        self.timer.start(66)             # ~15 fps: plenty for phone detection, far less CPU
 
-    def on_text(self, translation, label):
-        self.transcript.appendPlainText(f"[{label or '-'}] {translation}")
+    def on_text(self, language, source, en):
+        """Audio thread: show source + translation right away and hand it to kev."""
+        language = language.strip("<|>")
+        if language == "en" or not source or source == en:
+            body = en
+        else:
+            body = f"{language}: {source} → {en}"
+        self.transcript.appendPlainText(f"[?] {body}")
+        self._pending.append(en)
+        self.classifier.submit(en)
+
+    def on_label(self, text, label):
+        """kev answered: patch the matching '[?]' line with its label."""
+        if text in self._pending:
+            self._pending.remove(text)
+        lines = self.transcript.toPlainText().splitlines()
+        for i, line in enumerate(lines):
+            if not line.startswith("[?] "):
+                continue
+            body = line[4:]
+            if body == text or body.endswith(f" → {text}"):
+                lines[i] = f"[{label or '-'}] {body}"
+                break
+        self.transcript.setPlainText("\n".join(lines))
 
     def tick(self):
         ok, frame = self.cap.read()
@@ -63,7 +89,7 @@ class Window(QMainWindow):
         self.video.setPixmap(QPixmap.fromImage(img).scaled(
             self.video.size(),
             Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
+            Qt.TransformationMode.FastTransformation,
         ))
 
         self.status.setText(
@@ -74,12 +100,13 @@ class Window(QMainWindow):
         self.timer.stop()
         self.cap.release()
         self.audio.stop()          # sets flag; thread exits within ~32 ms
+        self.classifier.stop()     # drains the queue, then kills the kev worker
         e.accept()
 
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
-    w = Window(Detector(), AudioPipeline())
+    w = Window(Detector(), AudioPipeline(), KevClassifier())
     w.resize(900, 800)
     w.show()
     sys.exit(app.exec())

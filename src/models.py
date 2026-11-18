@@ -1,5 +1,6 @@
 import json
 import os
+import queue
 import subprocess
 import threading
 
@@ -12,10 +13,10 @@ from pathlib import Path
 import numpy as np
 import pyaudio
 import torch
+torch.set_num_threads(4)      # stop torch CPU ops (mel STFT, generate bookkeeping) from saturating every core
 from PyQt6.QtCore import QObject, pyqtSignal
 from ultralytics import YOLO
-
-from silero_vad import load_silero_vad, VADIterator
+from silero_vad import load_silero_vad, get_speech_timestamps
 
 import onnxruntime as ort
 from optimum.onnxruntime import ORTModelForSpeechSeq2Seq
@@ -60,9 +61,10 @@ class Detector:
 
 
 SAMPLE_RATE = 16000
-CHUNK = 512           # samples per frame; silero requires exactly 512 @ 16 kHz
-MAX_AUDIO_SECONDS = 30          # Whisper consumes 30 s windows
-TARGET_PEAK = 0.95              # per-utterance normalization target
+CHUNK = 512                 # samples per PyAudio read (~32 ms)
+CHUNK_SECONDS = 9           # fixed 9 s chunks, no overlap
+MIN_SPEECH_SECONDS = 0.5    # chunks where silero finds less speech than this are skipped
+MAX_NEW_TOKENS = 128
 
 
 def _pick_provider(preferred=None):
@@ -75,14 +77,11 @@ def _pick_provider(preferred=None):
 
 
 class AudioPipeline(QObject):
-    text_ready = pyqtSignal(str, str)     # (translation, kev label), emitted from worker thread
+    text_ready = pyqtSignal(str, str, str)  # (language, source text, english), worker thread
 
     def __init__(self, model_dir=None, provider=None):
         super().__init__()
-        model_dir = Path(model_dir) if model_dir else _HERE / "whisper-base"
-
-        self._vad_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        self._vad_model = load_silero_vad().to(self._vad_device)
+        model_dir = Path(model_dir) if model_dir else _HERE / "whisper-small-fp16"
 
         # Whisper runs through ONNX Runtime instead of faster-whisper/ctranslate2.
         session_options = ort.SessionOptions()
@@ -91,30 +90,28 @@ class AudioPipeline(QObject):
             str(model_dir),
             subfolder="onnx",
             export=False,
-            local_files_only=True,                  # model is shipped in ./whisper-base
+            local_files_only=True,                  # model is shipped in ./whisper-small-fp16
             provider=_pick_provider(provider),
             session_options=session_options,
             use_io_binding=False,
         )
-        # Optimum normally keeps outputs on the provider's device (e.g. cuda), but
-        # transformers builds Whisper's logits processors on the input (CPU) device.
-        # Keeping the Optimum tensor boundary on CPU avoids that device mismatch;
-        # the ONNX sessions still execute on CUDA.
-        for part in self._whisper.parts:
-            part._device = torch.device("cpu")
+        # Everything runs on the provider's device (cuda:0 when the CUDA EP is picked):
+        # inputs are moved onto that device before generate, so the whole decode loop,
+        # logits processors included, works with CUDA tensors.
+        self._device = self._whisper.device
         self._processor = AutoProcessor.from_pretrained(str(model_dir), local_files_only=True)
 
-        # kev-0.5b runs in its own interpreter (src/kev_worker.py over pipes, no server).
-        self._kev_proc = None
+        # silero VAD trims non-speech out of each window (kev-listen's vad_filter=True)
+        self._vad_model = load_silero_vad()
+
+        # capture thread and asr thread are separate, so audio keeps flowing while
+        # whisper thinks: capture queues full 9 s chunks, asr drains them.
         self._running = False
+        self._queue = queue.Queue(maxsize=4)        # filled 9 s chunks
+        self._capture_thread = None
         self._thread = None
 
-    def _silero(self):
-        vad = VADIterator(
-            self._vad_model,
-            sampling_rate=SAMPLE_RATE,
-            min_silence_duration_ms=100,   # snappier end-of-speech
-        )
+    def _capture_loop(self):
         p = pyaudio.PyAudio()
         stream = p.open(
             format=pyaudio.paInt16,
@@ -123,71 +120,124 @@ class AudioPipeline(QObject):
             input=True,
             frames_per_buffer=CHUNK,
         )
-        buffer, in_speech = [], False
+        partial, filled = [], 0
         try:
             while self._running:
                 raw = stream.read(CHUNK, exception_on_overflow=False)
-                int16 = np.frombuffer(raw, dtype=np.int16)
-                float32 = int16.astype(np.float32) / 32768.0
-                evt = vad(torch.from_numpy(float32).to(self._vad_device), return_seconds=True)
-
-                if evt:
-                    if "start" in evt:
-                        in_speech = True
-                    elif "end" in evt:
-                        in_speech = False
-                        if buffer:
-                            yield np.concatenate(buffer)
-                            buffer = []
-
-                if in_speech:
-                    buffer.append(int16)
+                partial.append(raw)
+                filled += len(raw)
+                if filled >= SAMPLE_RATE * CHUNK_SECONDS:
+                    chunk, partial, filled = b"".join(partial), [], 0
+                    try:
+                        self._queue.put_nowait(chunk)
+                    except queue.Full:
+                        # transcription fell behind: drop the oldest chunk, keep recent
+                        try:
+                            self._queue.get_nowait()
+                        except queue.Empty:
+                            pass
+                        self._queue.put_nowait(chunk)
         finally:
             stream.stop_stream()
             stream.close()
             p.terminate()
 
-    @staticmethod
-    def _normalize(audio: np.ndarray) -> np.ndarray:
-        """Auto-gain + peak limiter: scale the utterance to TARGET_PEAK, never clip."""
-        peak = float(np.max(np.abs(audio))) if audio.size else 0.0
-        if peak < 1e-4:      # effectively silence
-            return audio
-        gain = TARGET_PEAK / peak
-        return np.clip(audio * gain, -1.0, 1.0)
+    def _asr_loop(self):
+        while self._running:
+            try:
+                chunk = self._queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if not self._running:
+                break
+            result = self._process_window(chunk)
+            if result:
+                self.text_ready.emit(*result)
+
+    def _process_window(self, raw: bytes):
+        """One window: silero trims non-speech, whisper transcribes + translates.
+
+        Same recipe as whisper_test.py / kev-listen (vad_filter=True,
+        condition_on_previous_text=False, transcribe first / translate only non-en).
+        """
+        audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        timestamps = get_speech_timestamps(
+            torch.from_numpy(audio), self._vad_model, sampling_rate=SAMPLE_RATE
+        )
+        if not timestamps:
+            return None                             # pure silence/noise in this window
+        speech = np.concatenate([audio[t["start"]:t["end"]] for t in timestamps])
+        if speech.size < SAMPLE_RATE * MIN_SPEECH_SECONDS:
+            return None                             # not enough speech to bother whisper
+
+        features = self._processor(
+            speech, sampling_rate=SAMPLE_RATE, return_tensors="pt"
+        ).input_features.to(self._device)
+        language = self._detect_language(features)          # e.g. '<|uk|>'
+
+        source_text = self._generate(features, "transcribe")
+        if not source_text:
+            return None
+        if language == "<|en|>":
+            return "en", source_text, source_text
+        en_text = self._generate(features, "translate")
+        if not en_text:
+            return None
+        return language, source_text, en_text
+
+    def _generate(self, features, task):
+        """One whisper decode pass; every window is independent (no text carryover)."""
+        generated = self._whisper.generate(
+            features,
+            task=task,
+            num_beams=1,
+            max_new_tokens=MAX_NEW_TOKENS,
+        )
+        return self._processor.batch_decode(generated, skip_special_tokens=True)[0].strip()
 
     def _detect_language(self, features):
         """Whisper language detection: one decoder pass, argmax over lang tokens."""
         lang_id = int(self._whisper.detect_language(features)[0])
         return self._processor.tokenizer.decode([lang_id], skip_special_tokens=False)
 
-    def _whisper_transcribe(self, audio_int16):
-        """Detect the source language, then translate the utterance to English."""
-        audio = self._normalize(audio_int16.astype(np.float32) / 32768.0)
-        audio = audio[: SAMPLE_RATE * MAX_AUDIO_SECONDS]
+    def start(self):
+        if self._running:
+            return
+        self._running = True
+        self._capture_thread = threading.Thread(target=self._capture_loop, daemon=True)
+        self._thread = threading.Thread(target=self._asr_loop, daemon=True)
+        self._capture_thread.start()
+        self._thread.start()
 
-        features = self._processor(
-            audio, sampling_rate=SAMPLE_RATE, return_tensors="pt"
-        ).input_features
-        language = self._detect_language(features)          # e.g. '<|uk|>'
+    def stop(self):
+        self._running = False
 
-        generated = self._whisper.generate(
-            features,
-            language=language,
-            task="translate",      # whisper translates back to en tokens
-            num_beams=1,
-            max_new_tokens=224,
-        )
-        text = self._processor.batch_decode(generated, skip_special_tokens=True)[0].strip()
-        return language, text
 
-    def _classify(self, text):
+class KevClassifier(QObject):
+    """Labels transcribed utterances with the local kev-0.5b model.
+
+    Decoupled from the audio pipeline: callers feed transcriptions into submit(),
+    a worker thread drains the queue through the kev subprocess, and label_ready
+    carries (text, label) back to the GUI thread.
+    """
+
+    label_ready = pyqtSignal(str, str)    # (text, label), emitted from the worker thread
+
+    def __init__(self):
+        super().__init__()
+        # kev-0.5b runs in its own interpreter (src/kev_worker.py over pipes, no server).
+        self._proc = None
+        self._queue = queue.Queue()
+        self._running = False
+        self._thread = None
+
+    def _ask_kev(self, text):
         """Ask the local kev-0.5b model whether the utterance is productive, unproductive or neutral."""
-        if self._kev_proc is None or self._kev_proc.poll() is not None:
+        if self._proc is None or self._proc.poll() is not None:
             # kev needs its own interpreter (Python 3.13, torch 2.8, transformers 5.x);
             # importing kev_use from anything else execv's the process away.
             kev_python = _HERE / "kev-source" / ".venv" / "bin" / "python"
-            self._kev_proc = subprocess.Popen(
+            self._proc = subprocess.Popen(
                 [str(kev_python), str(KEV_WORKER)],
                 cwd=_HERE,
                 stdin=subprocess.PIPE,
@@ -196,24 +246,26 @@ class AudioPipeline(QObject):
                 bufsize=1,             # line-buffered both ways
             )
         try:
-            self._kev_proc.stdin.write(json.dumps({"content": text}) + "\n")
-            self._kev_proc.stdin.flush()
-            reply = json.loads(self._kev_proc.stdout.readline())
+            self._proc.stdin.write(json.dumps({"content": text}) + "\n")
+            self._proc.stdin.flush()
+            reply = json.loads(self._proc.stdout.readline())
         except Exception:
-            self._kev_proc.kill()      # worker wedged or died; respawn next time
-            self._kev_proc = None
-            return ""                  # audio/transcription still shown, just unlabelled
+            self._proc.kill()          # worker wedged or died; respawn next time
+            self._proc = None
+            return ""                  # transcription still shown, just unlabelled
         return str(reply.get("label", ""))
 
     def _run(self):
-        for speech in self._silero():
-            if not self._running:
-                break
-            _language, translation = self._whisper_transcribe(speech)
-            if not translation:
+        while self._running or not self._queue.empty():
+            try:
+                text = self._queue.get(timeout=0.5)
+            except queue.Empty:
                 continue
-            label = self._classify(translation)
-            self.text_ready.emit(translation, label)
+            self.label_ready.emit(text, self._ask_kev(text))
+
+    def submit(self, text):
+        """Queue a transcription for labelling; labels arrive via label_ready."""
+        self._queue.put(text)
 
     def start(self):
         if self._running:
@@ -224,9 +276,9 @@ class AudioPipeline(QObject):
 
     def stop(self):
         self._running = False
-        if self._kev_proc is not None:
+        if self._proc is not None:
             try:
-                self._kev_proc.terminate()
+                self._proc.terminate()
             except Exception:
                 pass
-            self._kev_proc = None
+            self._proc = None
